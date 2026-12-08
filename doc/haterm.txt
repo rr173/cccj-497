@@ -1,0 +1,226 @@
+                                  ------
+                                  HATerm
+                                  ------
+                           HAProxy's dummy HTTP
+                           server for benchmarks
+
+1. Background
+-------------
+
+HATerm is a dummy HTTP server that leverages the flexible and scalable
+architecture of HAProxy to ease benchmarking of HTTP agents in all versions of
+HTTP currently supported by HAProxy (HTTP/1, HTTP/2, HTTP/3), and both in clear
+and TLS / QUIC. It follows the same principle as its ancestor HTTPTerm [1],
+consisting in producing HTTP responses entirely configured by the request
+parameters (size, response time, status etc). It also preserves the spirit
+HTTPTerm which does not require any configuration beyond an optional listening
+address and a port number, though it also supports advanced configurations with
+the full spectrum of HAProxy features for specific testing. The goal remains
+to make it almost as fast as the original HTTPTerm so that it can become a
+de-facto replacement, with a compatible command line and request parameters
+that will not change users' habits.
+
+  [1] https://github.com/wtarreau/httpterm
+
+
+2. Compilation
+--------------
+
+HATerm may be compiled in the same way as HAProxy but with "haterm" as Makefile
+target to provide on the "make" command line as follows:
+
+  $ make -j $(nproc) TARGET=linux-glibc haterm
+
+HATerm supports HTTPS/SSL/TCP:
+
+  $ make TARGET=linux-glibc USE_OPENSSL=1 haterm
+
+It also supports QUIC:
+
+  $ make -j $(nproc) TARGET=linux-glibc USE_OPENSSL=1 USE_QUIC=1 haterm
+
+Technically speaking, it uses the regular HAProxy source and object code with a
+different command line parser. As such, all build options supported by HAProxy
+also apply to HATerm. See INSTALL for more details about how to compile them.
+
+
+3. Execution
+------------
+
+HATerm is a very easy to use HTTP server with supports for all the HTTP
+versions. It displays its usage when run without argument or wrong arguments:
+
+    $ ./haterm
+    Usage : haterm -L [<ip>]:<clear port>[:<TCP&QUIC SSL port>] [-L...]* [opts]
+    where <opts> may be any combination of:
+        -G <line> : multiple option; append <line> to the "global" section
+        -F <line> : multiple option; append <line> to the "frontend" section
+        -T <line> : multiple option; append <line> to the "traces" section
+        -C : dump the configuration and exit
+        -D : goes daemon
+        -b <keysize> : RSA key size in bits (ex: "2048", "4096"...)
+        -c <curves> : ECDSA curves (ex: "P-256", "P-384"...)
+        -v : shows version
+        -d : enable the traces for all http protocols
+        --quic-bind-opts <opts> : append options to QUIC "bind" lines
+        --tcp-bind-opts <opts> : append options to TCP "bind" lines
+
+
+Arguments -G, -F, -T permit to append one or multiple lines at the end of their
+respective sections. A tab character ('\t') is prepended at the beginning of
+the argument, and a line feed ('\n') is appended at the end. It is also
+possible to insert multiple lines at once using escape sequences '\n' and '\t'
+inside the string argument.
+
+As HAProxy, HATerm may listen on several TCP/UDP addresses which can be
+provided by multiple "-L" options. To be functional, it needs at least one
+correct "-L" option to be set.
+
+Examples:
+
+    $ ./haterm -L 127.0.0.1:8888        # listen on 127.0.0.1:8888 TCP address
+
+    $ ./haterm -L 127.0.0.1:8888:8889   # listen on 127.0.0.1:8888 TCP address,
+                                        # 127.0.01:8889 SSL/TCP address,
+                                        # and 127.0.01:8889 QUIC/UDP address
+
+    $ ./haterm -L 127.0.0.1:8888:8889 -L [::1]:8888:8889
+
+With USE_QUIC_OPENSSL_COMPAT support, the user must configure a global
+section as for HAProxy. HATerm sets internally its configuration in.
+memory as this is done by HAProxy from configuration files:
+
+    $ ./haterm -L 127.0.0.1:8888:8889
+    [NOTICE]   (1371578) : haproxy version is 3.4-dev4-ba5eab-28
+    [NOTICE]   (1371578) : path to executable is ./haterm
+    [ALERT]    (1371578) : Binding [haterm cfgfile:12] for frontend
+                           ___haterm_frontend___: this SSL library does not
+                           support the QUIC protocol. A limited compatibility
+                           layer may be enabled using the "limited-quic" global
+                           option if desired.
+
+Such an alert may be fixed with "-G' option:
+
+    $ ./haterm -L 127.0.0.1:8888:8889 -G "limited-quic"
+
+
+When the SSL support is not compiled in, the second port is ignored. This is
+also the case for the QUIC support.
+
+HATerm adjusts its responses depending on the requests it receives. An empty
+query string provides the information about how the URIs are understood by
+HATerm:
+
+    $ curl http://127.0.0.1:8888/?
+    HAProxy's dummy HTTP server for benchmarks - version 3.4-dev4.
+    All integer argument values are in the form [digits]*[kmgr] (r=random(0..1))
+    The following arguments are supported to override the default objects :
+     - /? or /?h         show this help.
+     - /?s=<size>        return <size> bytes.
+                         E.g. /?s=20k
+     - /?r=<retcode>     present <retcode> as the HTTP return code.
+                         E.g. /?r=404
+     - /?Q=<code>:<weight>[:<code>:<weight>...]
+                         present one of the <code> return codes, chosen
+                         following the weights, instead of r.
+                         E.g. /?Q=200:95:503:5
+     - /?c=<cache>       set the return as not cacheable if <1.
+                         E.g. /?c=0
+     - /?A=<req-after>   drain the request body after sending the response.
+                         E.g. /?A=1
+     - /?C=<close>       force the response to use close if >0.
+                         E.g. /?C=1
+     - /?K=<keep-alive>  force the response to use keep-alive if >0.
+                         E.g. /?K=1
+     - /?Y=<permille>    force the close for this share in 1/1000 of the
+                         responses (HTTP/1 only).
+                         E.g. /?Y=50 for 5% of the responses
+     - /?a=<bytes>       abort the response after <bytes> bytes of payload
+                         (close, RST_STREAM or RESET_STREAM).
+                         E.g. /?s=1m&a=100k
+     - /?F=<permille>    only abort this share in 1/1000 of the responses
+                         (0 disables).
+                         E.g. /?s=1m&a=100k&F=10 for 1% of the responses
+     - /?G=<enable>      abort the whole connection instead of the response
+                         if >0 (GOAWAY for HTTP/2, CONNECTION_CLOSE for
+                         HTTP/3).
+     - /?t=<time>        wait <time> milliseconds before responding.
+                         E.g. /?t=500
+     - /?T=<time>        wait <time> milliseconds for the share set by X.
+     - /?X=<permille>    share in 1/1000 of the requests waiting T instead of t.
+                         E.g. /?t=5&T=500&X=10 for 1% of the requests at 500 ms
+     - /?d=<form>        spread the response wait as a mean: 0 fixed,
+                         1 exponential, 2 lognormal. The wait results
+                         from t, T, W or l.
+                         E.g. /?t=100&d=1
+     - /?W=<ms>:<weight>[:<ms>:<weight>...]
+                         wait one of the <ms> times, chosen following the
+                         weights, instead of t.
+                         E.g. /?W=1:90:50:9:500:1
+     - /?l=<us>          wait <us> microseconds more for each other request
+                         in progress, all threads together.
+                         E.g. /?t=5&l=200
+     - /?k=<enable>      Enable transfer encoding chunked with only one chunk
+                         if >0.
+     - /?p=<size>        Make pieces no larger than this if >0, with a pause of
+                         0 to 15 ms between them (disable fast-forward and
+                         splicing).
+                         E.g. /?s=64k&p=1k
+     - /?P=<time>        pause <time> milliseconds after responding (delays
+                         the close and the next request of the connection).
+                         E.g. /?P=100
+     - /?b=<bodylen>     <0: send content-length; 0: don't; >0: send this value.
+                         E.g. /?b=0   /?b=100k
+     - /?R=<enable>      Enable sending random data if >0.
+     - /?e=<enable>      Send an ETag header if >0, made of a hash of the URI
+                         seeded with <enable>.
+     - /?v=<verbose>     Send the X-req and X-rsp headers if >0 (default).
+     - /?B=<maxbody>     Respond once <maxbody> bytes of the request body were
+                         received, the rest is drained after the response.
+                         E.g. /?B=10000
+
+    Note that those arguments may be cumulated on one line separated by a set of
+    delimiters among [&?,;/] :
+     -  GET /?s=20k&c=1&t=700&K=30r HTTP/1.0
+     -  GET /?r=500?s=0?c=0?t=1000 HTTP/1.0
+
+
+Apart from the help page, the 100-continue and the 400/408 error responses,
+each response carries two informational headers, unless ?v=0 is set:
+
+    X-req: time=<req-time> us
+    X-rsp: id=dummy, code=<code>, cache=<0|1>,[ chunked,] size=<size>,
+           time=<wait> us (<real-wait> real)
+
+<req-time> is the time in microseconds from the creation of the stream, once
+the request headers were received, to the end of the request, so it covers the
+upload of the request body. It is -1 when the body is drained after the
+response (?A=1, or ?B= once its amount was received). <wait> is the delay
+selected from t, T, W or l (and possibly spread by d), and <real-wait> the
+one really spent waiting, both in microseconds. As the delay is scheduled on
+the millisecond clock while the wait is measured in nanoseconds, <real-wait>
+may be up to 1 ms shorter than <wait>.
+
+?Y= only closes HTTP/1 connections. To close HTTP/2 or HTTP/3 connections after
+a given number of requests, use "tune.h2.fe.max-total-streams" or
+"tune.quic.fe.stream.max-total" in the global section, e.g. with -G.
+
+The pauses of ?p= and ?P= are bounded by "timeout client", as the delay of
+?t=: a longer one ends with a 408 error or an aborted response. Raise it with
+-F "timeout client <time>" if needed.
+
+With HTTP/3, ?a= resets the stream with RESET_STREAM, which discards the
+payload not yet sent or acknowledged, so the client may get less than <bytes>,
+and nothing at all with ?a=0.
+
+The H1 mux checks the announced length: with a wrong ?b= value, the client gets
+this content-length and the response is aborted (connection close) instead of a
+different amount of payload. Over HTTP/2 and HTTP/3, the header is forwarded as
+is and only the client can detect the mismatch. With ?b=0, HTTP/1.1 responses
+are sent chunked by the mux, HTTP/1.0 ones end with the close.
+
+The frontend counters are updated as for an HTTP proxy, so that "show stat" and
+the exporters report the requests, the responses per status class and the bytes
+of a haterm frontend. As haterm is also the server, the request bytes count as
+received and sent ("bin"), and the response bytes as received from the server
+("bout") and sent to the client.
