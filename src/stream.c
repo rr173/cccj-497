@@ -45,6 +45,7 @@
 #include <haproxy/pool.h>
 #include <haproxy/proxy.h>
 #include <haproxy/queue.h>
+#include <haproxy/resp_policy.h>
 #include <haproxy/sc_strm.h>
 #include <haproxy/server.h>
 #include <haproxy/resolvers.h>
@@ -442,6 +443,7 @@ void *stream_new(struct session *sess, struct stconn *sc, struct buffer *input)
 
 	/* Memory reserved by addons during configuration parsing. */
 	s->memory_slot = NULL;
+	s->resp_policy = NULL;
 	if (pool_head_strm_memslot) {
 		if (unlikely((s->memory_slot = pool_zalloc(pool_head_strm_memslot)) == NULL))
 			goto out_fail_alloc;
@@ -675,6 +677,11 @@ void stream_free(struct stream *s)
 	int flush_pools = 0;
 
 	TRACE_POINT(STRM_EV_STRM_FREE, s);
+
+	/* Release the policy pin and its in-flight accounting.  Policy objects
+	 * themselves are retained by the global registry.
+	 */
+	resp_policy_stream_free(s);
 
 	/* detach the stream from its own task before even releasing it so
 	 * that walking over a task list never exhibits a dying stream.

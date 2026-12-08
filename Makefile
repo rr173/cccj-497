@@ -199,7 +199,9 @@ endif
 # CROSS_TOOLCHAIN is an optional prefix for the target's tools, e.g.
 # CROSS_TOOLCHAIN=arm-linux-gnueabi- for arm-linux-gnueabi-gcc, -nm, etc.
 CROSS_TOOLCHAIN =
-CC = $(if $(CROSS_TOOLCHAIN),$(CROSS_TOOLCHAIN)gcc,cc)
+# Use gcc directly in this task image because /usr/local/bin/cc is a harness
+# wrapper rather than a compiler.  Command-line CC still overrides this value.
+CC = $(if $(CROSS_TOOLCHAIN),$(CROSS_TOOLCHAIN)gcc,gcc)
 LD = $(CC)
 NM = $(CROSS_TOOLCHAIN)nm
 OBJCOPY = $(CROSS_TOOLCHAIN)objcopy
@@ -1041,7 +1043,8 @@ OBJS += src/mux_h1.o src/log.o						\
         src/http_acl.o src/dict.o src/dgram.o src/pipe.o		\
         src/hpack-huff.o src/hpack-enc.o src/ebtree.o src/hash.o	\
         src/httpclient_cli.o src/version.o src/ncbmbuf.o src/ech.o	\
-        src/flt_decomp.o src/cfgparse-peers.o src/haterm.o
+        src/flt_decomp.o src/cfgparse-peers.o src/haterm.o	\
+        src/resp_policy.o
 
 ifneq ($(TRACE),)
   OBJS += src/calltrace.o

@@ -1,0 +1,139 @@
+Response rewrite policy versions
+=================================
+
+This document describes the online response-header retention policy added to
+HAProxy.  A policy version is an immutable, named set of rules.  Each rule
+selects responses by response type/status and optionally by `Content-Type`
+prefix or `Content-Disposition` substring, and lists the response headers
+which must be retained.  The same policy also defines the external processing
+marker added to rewritten responses.
+
+The control plane is available on the HAProxy Unix statistics/CLI socket.  No
+configuration reload or process restart is required to publish or roll back a
+version.
+
+An HTTP frontend may optionally contain the standard filter declaration::
+
+    frontend example
+        mode http
+        bind 127.0.0.1:8080
+        filter response-policy
+        default_backend servers
+
+The policy engine is also hooked directly into the common HTTP response header
+path, so runtime publication works without a special configuration directive.
+The `filter response-policy` declaration is accepted for explicit configuration
+and filter-framework visibility; all version management remains online through
+the CLI.
+
+Policy command syntax
+---------------------
+
+Publish a new version and make it active atomically.  The backslashes below
+only wrap the example for readability; the CLI receives each command as one
+line::
+
+    response-policy publish <version-id> marker <marker-header-name> [marker-value] rule <response-type> [status <status-selectors>] [content-type <content-type-prefix>] [disposition <substring>] keep <comma-separated-header-names> [rule ...]
+
+The marker value defaults to the version id.  If `marker` is followed by a
+non-option token, that token is used as the marker value.  The marker header is
+removed from the original response and re-added by HAProxy, so the marker is
+always authoritative.
+
+Status selectors accept comma-separated values such as `200,206`, ranges such
+as `200-299`, class shortcuts such as `2xx`, or `all`.  Header names are
+case-insensitive.  Common built-in response types are `download`, `2xx`,
+`3xx`, `4xx`, `5xx`, `success`, `redirect`, and `default`; arbitrary type
+labels are descriptive unless explicit selectors are supplied.
+
+Example: restore a policy which keeps the download headers that an erroneous
+version omitted.  It is shown wrapped; send it as one CLI line::
+
+    response-policy publish v-approved-20261208 \
+        marker X-Response-Policy v-approved-20261208 \
+        rule download status 200,206 \
+            content-type application/octet-stream \
+            disposition attachment \
+            keep Content-Disposition,Accept-Ranges,Content-Length,Content-Type,ETag,Last-Modified \
+        rule 2xx status 200-299 \
+            keep Content-Type,Content-Length,Cache-Control,ETag,Last-Modified \
+        rule default \
+            keep Content-Type,Content-Length
+
+Activate an already published/approved version in the same process::
+
+    response-policy rollback v-approved-20261208
+    response-policy activate v-approved-20261208
+
+Inspect the active version, all registered versions, rule definitions, and
+in-flight pins::
+
+    show response-policy
+    show response-policy json
+    response-policy show json
+
+Compatibility aliases are accepted:
+
+- `show response-policies [json]`
+- `show response policy [json]`
+- `response policy ...`
+- `policy ...`
+- `set response-policy ...`
+- `set policy ...`
+
+Publication and rollback semantics
+----------------------------------
+
+A publication is parsed and validated completely before it is inserted into
+the registry or published.  An invalid status selector, invalid header name,
+duplicate version id, or memory allocation failure rejects the candidate.
+The active pointer is not changed and the current policy continues to handle
+traffic.
+
+Rollback is an atomic pointer swap to an immutable registered version.  Every
+published version remains in the registry for the lifetime of the process so
+that responses which pinned an older version can finish safely.
+
+Each HTTP response pins the policy selected when its response headers are
+committed by the common HTTP response analyzer.  That pointer is stored in
+the stream.  Header rewriting happens synchronously at that commit point.
+Later publication or rollback does not re-evaluate the response, including
+its body forwarding, chunk data, trailers, or the final chunk terminator.
+Thus one response can never contain rules from two policy versions.
+
+A request whose response headers are committed after a successful publication
+uses the new version.  Requests already committed to an older version continue
+with that older version even when a rollback occurs while their long response
+is still streaming.  New transactions on the same reused HTTP/1.1 connection
+(and independent multiplexed HTTP/2 streams) select the current version when
+their own response headers are committed.
+
+Framing and connection-management headers such as `Content-Length`,
+`Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `TE`, and
+`Trailer` are always preserved.  This prevents a retention list from breaking
+HTTP framing or keep-alive/reuse behavior.  The policy engine also skips
+HAProxy's own applet responses, such as the built-in statistics HTTP applet.
+
+Verification
+------------
+
+A standard-library end-to-end scenario is included at
+`tests/resp_policy/test_resp_policy.py`.  It starts a chunked keep-alive
+origin and the built HAProxy binary, then verifies:
+
+- successful and failed publication atomicity;
+- externally visible policy markers;
+- header retention/removal for download and default responses;
+- rollback to an approved version;
+- a long chunked response spanning a rollback with intact body and unchanged
+  pinned marker;
+- multiple concurrent long streams and reused keep-alive connections;
+- sequential policy switches on one connection;
+- release of per-stream pin accounting.
+
+Run it with::
+
+    python3 -I tests/resp_policy/test_resp_policy.py
+
+The script uses `/workspace/haproxy` by default; set `HAPROXY_BIN` to another
+binary if needed.  Set `RP_NBTHREAD=4` to exercise the multi-threaded build.

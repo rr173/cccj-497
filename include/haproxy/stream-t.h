@@ -35,6 +35,7 @@
 #include <haproxy/stick_table-t.h>
 #include <haproxy/vars-t.h>
 
+struct resp_policy;
 
 /* Various Stream Flags, bits values 0x01 to 0x100 (shift 0).
  * Please also update the txn_show_flags() function below in case of changes.
@@ -360,6 +361,12 @@ struct stream {
 
 	struct ocsp_clt_check_ctx *ocsp_clt_check_ctx; /* used for client ssl certificate's ocsp check */
 	char *memory_slot;                      /* general-purpose storage accessed via stream_get_memslot() */
+
+	/* Response policy version pinned when this stream's final response
+	 * headers were processed.  The policy object itself is retained for the
+	 * whole process lifetime, so this pointer stays valid until free.
+	 */
+	struct resp_policy *resp_policy;
 };
 
 #endif /* _HAPROXY_STREAM_T_H */

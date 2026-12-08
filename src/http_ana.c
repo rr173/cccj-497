@@ -32,6 +32,7 @@
 #include <haproxy/net_helper.h>
 #include <haproxy/proxy.h>
 #include <haproxy/regex.h>
+#include <haproxy/resp_policy.h>
 #include <haproxy/sc_strm.h>
 #include <haproxy/server-t.h>
 #include <haproxy/stats.h>
@@ -2069,6 +2070,12 @@ int http_process_res_common(struct stream *s, struct channel *rep, int an_bit, s
 	 */
 	if (!http_eval_after_res_rules(s))
 		goto return_int_err;
+
+	/* Apply the online response policy and pin the immutable version used
+	 * by this response.  This is the header-commit point: the selected
+	 * version remains in effect through body and chunk-terminator phases.
+	 */
+	resp_policy_apply_response(s, msg, txn->status);
 
 	/* Filter the response headers if there are filters attached to the
 	 * stream.
