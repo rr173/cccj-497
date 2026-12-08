@@ -49,6 +49,24 @@
 #define SPOP_FRM_FL_FIN         0x00000001
 #define SPOP_FRM_FL_ABRT        0x00000002
 
+/* Limits for the fragmented ACK response extension. A response is the full
+ * LIST-OF-ACTIONS carried by one AGENT-ACK exchange; when it does not fit in
+ * a single frame it is split into several fragments sharing the same
+ * STREAM-ID/FRAME-ID. <max_response_size> bounds the total number of action
+ * bytes of one response, reassembled or not. */
+#define SPOP_DEFAULT_MAX_RESPONSE_SIZE  32768
+#define SPOP_MIN_MAX_RESPONSE_SIZE      256
+#define SPOP_MAX_MAX_RESPONSE_SIZE      (1u << 24) /* 16 MiB hard sanity cap */
+
+/* Capability tokens used to negotiate the fragmented ACK extension during
+ * the HELLO handshake. "fragmentation" is the historical SPOP token, revived
+ * for this extension; "response-fragmentation" is the canonical token
+ * documented in doc/SPOE.txt. The parser also accepts a few aliases. */
+#define SPOP_CAP_FRAGMENTATION   "fragmentation"
+#define SPOP_CAP_RESP_FRAG       "response-fragmentation"
+#define SPOP_CAP_RESP_FRAG_ALT1  "response-frag"
+#define SPOP_CAP_RESP_FRAG_ALT2  "ack-fragmentation"
+
 
 /* All supported SPOP actions */
 enum spoe_action_type {
@@ -135,7 +153,9 @@ enum spop_frame_type {
 /* SPOE agent flags */
 #define SPOE_FL_CONT_ON_ERR       0x00000001 /* Do not stop events processing when an error occurred */
 #define SPOE_FL_PIPELINING        0x00000002 /* Set when SPOE agent supports pipelining (set by default) */
-/* unused 0x00000004..0x00000010 */
+#define SPOE_FL_RESP_FRAG         0x00000004 /* Set when fragmented ACK responses are enabled (set by default);
+                                               * the extension is only used after a HELLO capability negotiation */
+/* unused 0x00000008..0x00000010 */
 #define SPOE_FL_FORCE_SET_VAR     0x00000020 /* Set when SPOE agent will set all variables from agent (and not only known variables) */
 
 /* Describe a SPOE agent. */
@@ -162,6 +182,7 @@ struct spoe_agent {
 	char                 *var_t_total;    /* Variable to set to report the cumulative processing time, in the TXN scope */
 	unsigned int          flags;          /* SPOE_FL_* */
 	unsigned int          max_frame_size; /* Maximum frame size for this agent, before any negotiation */
+	unsigned int          max_response_size; /* Maximum total action bytes for one ACK response (reassembled included) */
 
 	struct list *events;                  /* List of SPOE messages that will be sent
 					       * for each supported events */

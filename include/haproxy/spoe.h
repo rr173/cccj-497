@@ -28,11 +28,20 @@
 #include <haproxy/spoe-t.h>
 
 struct appctx;
+struct stconn;
 
 extern const struct ist spop_err_reasons[SPOP_ERR_ENTRIES];
 extern const struct spop_version spop_supported_versions[];
 
 struct spoe_agent *spoe_appctx_agent(struct appctx *appctx);
+
+/* Return the reassembled LIST-OF-ACTIONS payload of a fragmented ACK
+ * response held by the SPOP mux stream attached to the backend connector
+ * <sc>, or NULL if the stream has no complete fragmented ACK yet. On success
+ * <*len> is set to the payload length. The returned memory is owned by the
+ * mux stream and stays valid until that stream is destroyed, i.e. until the
+ * SPOE applet has finished processing the response. */
+const char *spop_mux_frag_ack(struct stconn *sc, size_t *len);
 
 /* Encode a buffer. Its length <len> is encoded as a varint, followed by a copy
  * of <str>. It must have enough space in <*buf> to encode the buffer, else an

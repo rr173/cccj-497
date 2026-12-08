@@ -33,6 +33,7 @@
 #define SPOP_CF_END_REACHED     0x00040000  // pending data too short with RCVD_SHUT present
 #define SPOP_CF_ERR_PENDING     0x00080000  /* A write error was detected (block sends but not reads) */
 #define SPOP_CF_ERROR           0x00100000  /* A read error was detected (handled has an abort) */
+#define SPOP_CF_RESP_FRAG       0x00200000  /* The agent negotiated the fragmented ACK response extension */
 
 
 /* This function is used to report flags in debugging tools. Please reflect
@@ -44,13 +45,25 @@ static forceinline char *spop_conn_show_flags(char *buf, size_t len, const char 
 #define _(f, ...) __APPEND_FLAG(buf, len, delim, flg, f, #f, __VA_ARGS__)
 	/* prologue */
 	_(0);
-	/* flags */
-	_(SPOP_CF_MUX_MALLOC, _(SPOP_CF_MUX_MFULL, _(SPOP_CF_WAIT_INLIST,
-	_(SPOP_CF_DEM_DALLOC, _(SPOP_CF_DEM_DFULL, _(SPOP_CF_DEM_MROOM,
-	_(SPOP_CF_DEM_SALLOC, _(SPOP_CF_DEM_SFULL, _(SPOP_CF_DEM_TOOMANY,
-	_(SPOP_CF_DISCO_SENT, _(SPOP_CF_DISCO_FAILED, _(SPOP_CF_WAIT_FOR_HS,
-	_(SPOP_CF_DEM_SHORT_READ, _(SPOP_CF_RCVD_SHUT, _(SPOP_CF_END_REACHED,
-	_(SPOP_CF_ERR_PENDING, _(SPOP_CF_ERROR)))))))))))))))));
+	/* flags, in bit order */
+	_(SPOP_CF_MUX_MALLOC);
+	_(SPOP_CF_MUX_MFULL);
+	_(SPOP_CF_WAIT_INLIST);
+	_(SPOP_CF_DEM_DALLOC);
+	_(SPOP_CF_DEM_DFULL);
+	_(SPOP_CF_DEM_MROOM);
+	_(SPOP_CF_DEM_SALLOC);
+	_(SPOP_CF_DEM_SFULL);
+	_(SPOP_CF_DEM_TOOMANY);
+	_(SPOP_CF_DISCO_SENT);
+	_(SPOP_CF_DISCO_FAILED);
+	_(SPOP_CF_WAIT_FOR_HS);
+	_(SPOP_CF_DEM_SHORT_READ);
+	_(SPOP_CF_RCVD_SHUT);
+	_(SPOP_CF_END_REACHED);
+	_(SPOP_CF_ERR_PENDING);
+	_(SPOP_CF_ERROR);
+	_(SPOP_CF_RESP_FRAG);
 	/* epilogue */
 	_(~0U);
 	return buf;
@@ -59,7 +72,8 @@ static forceinline char *spop_conn_show_flags(char *buf, size_t len, const char 
 
 /**** SPOP stream flags (32 bit), in spop_strm->flags ****/
 #define SPOP_SF_NONE           0x00000000
-#define SPOP_SF_ACK_RCVD       0x00000001 /* ACK freme received */
+#define SPOP_SF_ACK_RCVD       0x00000001 /* ACK frame received */
+#define SPOP_SF_FRAG_READY     0x00000002 /* A complete fragmented ACK was reassembled (spop_strm->frag_data) */
 
 /* Stream flags indicating the reason the stream is blocked */
 #define SPOP_SF_BLK_MBUSY      0x00000010 /* blocked waiting for mux access (transient) */
@@ -77,8 +91,12 @@ static forceinline char *spop_strm_show_flags(char *buf, size_t len, const char 
 #define _(f, ...) __APPEND_FLAG(buf, len, delim, flg, f, #f, __VA_ARGS__)
 	/* prologue */
 	_(0);
-	/* flags */
-	_(SPOP_SF_ACK_RCVD, _(SPOP_SF_BLK_MBUSY, _(SPOP_SF_BLK_MROOM, _(SPOP_SF_NOTIFIED))));
+	/* flags, in bit order */
+	_(SPOP_SF_ACK_RCVD);
+	_(SPOP_SF_FRAG_READY);
+	_(SPOP_SF_BLK_MBUSY);
+	_(SPOP_SF_BLK_MROOM);
+	_(SPOP_SF_NOTIFIED);
 	/* epilogue */
 	_(~0U);
 	return buf;

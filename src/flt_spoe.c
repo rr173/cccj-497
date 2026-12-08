@@ -180,6 +180,13 @@ struct spoe_context {
 	struct buffer       buffer;       /* Buffer used to store a encoded messages */
 	struct buffer_wait  buffer_wait;  /* position in the list of resources waiting for a buffer */
 
+	/* Complete action list of a fragmented ACK reassembled by the SPOP
+	 * mux. When <ack_area> is non-NULL, <ack_len> bytes are decoded from
+	 * this mux-owned buffer instead of <buffer> (the single-frame path).
+	 * The pointer is valid until the exchange is finished. */
+	const char         *ack_area;
+	size_t              ack_len;
+
 	enum spoe_ctx_state state;        /* SPOE_CTX_ST_* */
 	unsigned int        flags;        /* SPOE_CTX_FL_* */
 	unsigned int        status_code;  /* SPOE_CTX_ERR_* */
@@ -501,8 +508,24 @@ static int spoe_handle_receiving_frame_appctx(struct appctx *appctx)
 	struct spoe_appctx *spoe_appctx = SPOE_APPCTX(appctx);
 	struct spoe_context *spoe_ctx = spoe_appctx->spoe_ctx;
 	int ret = 0;
+	size_t frag_len = 0;
+	const char *frag;
 
 	BUG_ON(b_data(&spoe_ctx->buffer));
+
+	/* A complete fragmented ACK reassembled by the SPOP mux is delivered
+	 * out of band: its action list lives in the mux stream and is read
+	 * directly by spoe_process_actions(). No bytes transit through
+	 * appctx->inbuf or spoe_ctx->buffer. */
+	frag = spop_mux_frag_ack(appctx_strm(appctx)->scb, &frag_len);
+	if (frag != NULL) {
+		spoe_ctx->ack_area = frag;
+		spoe_ctx->ack_len  = frag_len;
+		spoe_ctx->state    = SPOE_CTX_ST_DONE;
+		appctx->st0        = SPOE_APPCTX_ST_EXIT;
+		task_wakeup(spoe_ctx->strm->task, TASK_WOKEN_MSG);
+		return 1;
+	}
 
 	if (!b_data(&appctx->inbuf)) {
 		applet_need_more_data(appctx);
@@ -514,7 +537,7 @@ static int spoe_handle_receiving_frame_appctx(struct appctx *appctx)
 
 	if (b_data(&appctx->inbuf) > spoe_appctx->agent->max_frame_size) {
 		spoe_ctx->state = SPOE_CTX_ST_ERROR;
-		spoe_ctx->status_code = (spoe_appctx->status_code + 0x100);
+		spoe_ctx->status_code = 0x100 | SPOP_ERR_TOO_BIG;
 		spoe_appctx->status_code = SPOP_ERR_TOO_BIG;
 		appctx->st0 = SPOE_APPCTX_ST_EXIT;
 		task_wakeup(spoe_ctx->strm->task, TASK_WOKEN_MSG);
@@ -522,6 +545,10 @@ static int spoe_handle_receiving_frame_appctx(struct appctx *appctx)
 		goto end;
 	}
 
+	/* Single-frame ACK (historical convention): the action list arrives
+	 * through the regular applet input buffer. */
+	spoe_ctx->ack_area = NULL;
+	spoe_ctx->ack_len  = 0;
 	b_xfer(&spoe_ctx->buffer, &appctx->inbuf, b_data(&appctx->inbuf));
 	spoe_ctx->state = SPOE_CTX_ST_DONE;
 	appctx->st0 = SPOE_APPCTX_ST_EXIT;
@@ -872,21 +899,174 @@ static inline int spoe_decode_action_unset_var(struct stream *s, struct spoe_con
 	return 0;
 }
 
-/* Process SPOE actions for a specific event. It returns 1 on success. If an
- * error occurred, 0 is returned. */
+/* Validate one SPOP typed-data value, mirroring spoe_decode_data() but
+ * rejecting truncated encodings and reserved/unknown data type nibbles.
+ * On success *buf is moved past the value and 0 is returned; -1 on error. */
+static int spoe_validate_data(char **buf, char *end)
+{
+	char *p = *buf;
+	unsigned int type;
+	uint64_t v;
+	char *str;
+	uint64_t sz;
+
+	if (p >= end)
+		return -1;
+	type = (unsigned char)*p++;
+	switch (type & SPOP_DATA_T_MASK) {
+	case SPOP_DATA_T_NULL:
+	case SPOP_DATA_T_BOOL:
+		break;
+	case SPOP_DATA_T_INT32:
+	case SPOP_DATA_T_UINT32:
+	case SPOP_DATA_T_INT64:
+	case SPOP_DATA_T_UINT64:
+		if (decode_varint(&p, end, &v) == -1)
+			return -1;
+		break;
+	case SPOP_DATA_T_IPV4:
+		if (p + 4 > end)
+			return -1;
+		p += 4;
+		break;
+	case SPOP_DATA_T_IPV6:
+		if (p + 16 > end)
+			return -1;
+		p += 16;
+		break;
+	case SPOP_DATA_T_STR:
+	case SPOP_DATA_T_BIN:
+		if (spoe_decode_buffer(&p, end, &str, &sz) == -1)
+			return -1;
+		break;
+	default:
+		/* Types 10..15 are reserved and must not be sent. */
+		return -1;
+	}
+	*buf = p;
+	return 0;
+}
+
+/* Strictly validate a complete LIST-OF-ACTIONS without applying any action.
+ * Returns 1 if every action is fully and correctly encoded and the whole
+ * buffer is consumed; returns 0 on a truncated action, an illegal field
+ * encoding, an unknown action/scope/data type or trailing garbage.
+ *
+ * This first pass is the atomicity gate for ACK responses: the caller only
+ * applies actions after the entire list has been proven valid, so a bad
+ * response never partially updates the stream variables. */
+static int spoe_validate_actions(const char *base, size_t len)
+{
+	char *p = (char *)base;
+	char *end = p + len;
+
+	while (p < end) {
+		unsigned int type = (unsigned char)*p++;
+
+		if (type == SPOP_ACT_T_NOOP) {
+			/* Internal marker emitted by the mux for an empty ACK
+			 * payload: a single NOOP byte with no arguments. */
+			continue;
+		}
+
+		if (p >= end)
+			return 0;
+		{
+			unsigned int nbargs = (unsigned char)*p++;
+
+			if (type == SPOP_ACT_T_SET_VAR) {
+				char *str;
+				uint64_t sz;
+
+				if (nbargs != 3)
+					return 0;
+				if (p >= end)
+					return 0;
+				switch ((unsigned char)*p++) {
+				case SPOP_SCOPE_PROC:
+				case SPOP_SCOPE_SESS:
+				case SPOP_SCOPE_TXN:
+				case SPOP_SCOPE_REQ:
+				case SPOP_SCOPE_RES:
+					break;
+				default:
+					return 0;
+				}
+				if (spoe_decode_buffer(&p, end, &str, &sz) == -1)
+					return 0;
+				if (spoe_validate_data(&p, end) == -1)
+					return 0;
+			}
+			else if (type == SPOP_ACT_T_UNSET_VAR) {
+				char *str;
+				uint64_t sz;
+
+				if (nbargs != 2)
+					return 0;
+				if (p >= end)
+					return 0;
+				switch ((unsigned char)*p++) {
+				case SPOP_SCOPE_PROC:
+				case SPOP_SCOPE_SESS:
+				case SPOP_SCOPE_TXN:
+				case SPOP_SCOPE_REQ:
+				case SPOP_SCOPE_RES:
+					break;
+				default:
+					return 0;
+				}
+				if (spoe_decode_buffer(&p, end, &str, &sz) == -1)
+					return 0;
+			}
+			else {
+				return 0;
+			}
+		}
+	}
+
+	return 1;
+}
+
+/* Process SPOE actions for a specific event. The action list is taken from
+ * the reassembled fragmented-ACK buffer when present, otherwise from the
+ * context buffer used for single-frame ACKs. The whole list is validated
+ * before any variable is modified. It returns 1 on success, 0 if the action
+ * list is malformed (in which case no action was applied). */
 static int spoe_process_actions(struct stream *s, struct spoe_context *ctx, int dir)
 {
+	struct spoe_config *conf = FLT_CONF(ctx->filter);
+	struct spoe_agent  *agent = conf->agent;
 	char *p, *end;
 	int   ret;
 
-	p   = b_head(&ctx->buffer);
-	end = p + b_data(&ctx->buffer);
+	if (ctx->ack_area) {
+		p   = (char *)ctx->ack_area;
+		end = p + ctx->ack_len;
+	}
+	else {
+		p   = b_head(&ctx->buffer);
+		end = p + b_data(&ctx->buffer);
+	}
+
+	if (!spoe_validate_actions(p, end - p)) {
+		/* Clear error report: the request keeps all its original
+		 * business variables and routing decision. */
+		send_log(agent->fe, LOG_WARNING,
+			 "SPOE: [%s] invalid action list in ACK for sid=%u: "
+			 "truncated or illegal encoding, response rejected and "
+			 "no variable updated\n",
+			 agent->id, s->uniq_id);
+		return 0;
+	}
 
 	while (p < end)  {
 		enum spoe_action_type type;
 
 		type = *p++;
 		switch (type) {
+			case SPOP_ACT_T_NOOP:
+				break;
+
 			case SPOP_ACT_T_SET_VAR:
 				ret = spoe_decode_action_set_var(s, ctx, &p, end, dir);
 				if (!ret)
@@ -906,6 +1086,7 @@ static int spoe_process_actions(struct stream *s, struct spoe_context *ctx, int 
 
 	return 1;
   skip:
+	/* Unreachable for a validated list, but keep the defensive contract. */
 	return 0;
 }
 
@@ -970,8 +1151,11 @@ static void spoe_handle_processing_error(struct stream *s, struct spoe_agent *ag
 
 		memset(&smp, 0, sizeof(smp));
 		smp_set_owner(&smp, s->be, s->sess, s, dir|SMP_OPT_FINAL);
+		/* The value is an error reason code (engine error below 256 or
+		 * 256+SPOP status code), so expose it as an integer rather
+		 * than a boolean. */
 		smp.data.u.sint = ctx->status_code;
-		smp.data.type   = SMP_T_BOOL;
+		smp.data.type   = SMP_T_SINT;
 
 		spoe_set_var(ctx, "txn", agent->var_on_error,
 			     strlen(agent->var_on_error), &smp);
@@ -993,6 +1177,11 @@ static inline int spoe_start_processing(struct spoe_agent *agent, struct spoe_co
 	ctx->stats.t_process  = -1;
 
 	ctx->status_code = 0;
+
+	/* Each processing cycle owns its ACK source; drop any pointer to a
+	 * previous (possibly already released) reassembled mux buffer. */
+	ctx->ack_area = NULL;
+	ctx->ack_len  = 0;
 
 	/* Set the right flag to prevent request and response processing
 	 * in same time. */
@@ -1097,7 +1286,18 @@ static int spoe_process_messages(struct stream *s, struct spoe_context *ctx,
 	}
 
 	if (ctx->state == SPOE_CTX_ST_DONE) {
-		spoe_process_actions(s, ctx, dir);
+		if (!spoe_process_actions(s, ctx, dir)) {
+			/* The action list is truncated or illegally encoded:
+			 * nothing was applied (the validator runs before any
+			 * variable update). Report a clear SPOP invalid-frame
+			 * error to the request (the set-on-error variable gets
+			 * 256 + SPOP_ERR_INVALID) and let the common error path
+			 * disable SPOE for this transaction as configured. The
+			 * agent connection and other exchanges are untouched. */
+			ctx->status_code = 0x100 | SPOP_ERR_INVALID;
+			ret = 1;
+			goto end;
+		}
 		ret = 1;
 		ctx->frame_id++;
 		ctx->state = SPOE_CTX_ST_READY;
@@ -1233,6 +1433,8 @@ static struct spoe_context *spoe_create_context(struct stream *s, struct filter 
 	ctx->events      = conf->agent->events;
 	ctx->groups      = &conf->agent->groups;
 	ctx->buffer      = BUF_NULL;
+	ctx->ack_area    = NULL;
+	ctx->ack_len     = 0;
 	LIST_INIT(&ctx->buffer_wait.list);
 	ctx->buffer_wait.target = ctx;
 	ctx->buffer_wait.wakeup_cb = (int (*)(void *))spoe_wakeup_context;
@@ -1634,8 +1836,9 @@ static int cfg_parse_spoe_agent(const char *file, int linenum, char **args, int 
 		curagent->var_on_error   = NULL;
 		curagent->var_t_process  = NULL;
 		curagent->var_t_total    = NULL;
-		curagent->flags          = SPOE_FL_PIPELINING;
+		curagent->flags          = SPOE_FL_PIPELINING | SPOE_FL_RESP_FRAG;
 		curagent->max_frame_size = SPOP_MAX_FRAME_SIZE;
+		curagent->max_response_size = SPOP_DEFAULT_MAX_RESPONSE_SIZE;
 
 		/* The agent is owned by the filter configuration, which takes its
 		 * reference here. The applets will take theirs when created.
@@ -1784,6 +1987,20 @@ static int cfg_parse_spoe_agent(const char *file, int linenum, char **args, int 
 				curagent->flags &= ~SPOE_FL_PIPELINING;
 			else
 				curagent->flags |= SPOE_FL_PIPELINING;
+			goto out;
+		}
+		else if (strcmp(args[1], "response-fragmentation") == 0 ||
+		         strcmp(args[1], "fragmentation") == 0) {
+			/* Enable/disable the negotiated multi-frame ACK
+			 * extension. Enabled by default. When disabled,
+			 * HAProxy does not advertise the capability and keeps
+			 * rejecting non-FIN frames with FRAG_NOT_SUPPORTED. */
+			if (alertif_too_many_args(1, file, linenum, args, &err_code))
+				goto out;
+			if (kwm == 1)
+				curagent->flags &= ~SPOE_FL_RESP_FRAG;
+			else
+				curagent->flags |= SPOE_FL_RESP_FRAG;
 			goto out;
 		}
 		else if (strcmp(args[1], "async") == 0) {
@@ -1964,6 +2181,55 @@ static int cfg_parse_spoe_agent(const char *file, int linenum, char **args, int 
 			err_code |= ERR_ALERT | ERR_FATAL;
 			goto out;
 		}
+	}
+	else if (strcmp(args[0], "max-response-size") == 0 ||
+	         strcmp(args[0], "max-ack-size") == 0 ||
+	         strcmp(args[0], "max-action-size") == 0 ||
+	         strcmp(args[0], "max-action-bytes") == 0 ||
+	         strcmp(args[0], "max-response-bytes") == 0 ||
+	         strcmp(args[0], "max-ack-bytes") == 0 ||
+	         strcmp(args[0], "max-response-actions") == 0 ||
+	         strcmp(args[0], "response-max-size") == 0) {
+		/* Maximum total number of action bytes accepted in a single
+		 * AGENT-ACK response, including responses reassembled from
+		 * several fragments. A suffix 'k'/'m' (or 'K'/'M') may be
+		 * used. Defaults to SPOP_DEFAULT_MAX_RESPONSE_SIZE. */
+		unsigned long long val;
+		char *endp;
+		char unit;
+
+		if (!*args[1]) {
+			ha_alert("parsing [%s:%d] : '%s' expects an integer argument (bytes, optionally with a k/m suffix).\n",
+				 file, linenum, args[0]);
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
+		if (alertif_too_many_args(1, file, linenum, args, &err_code))
+			goto out;
+		val = strtoull(args[1], &endp, 10);
+		if (endp == args[1] || val == 0) {
+			ha_alert("parsing [%s:%d] : '%s' expects a positive integer argument, got '%s'.\n",
+				 file, linenum, args[0], args[1]);
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
+		unit = *endp;
+		if (unit == 'k' || unit == 'K') {
+			val *= 1024ULL;
+			endp++;
+		} else if (unit == 'm' || unit == 'M') {
+			val *= 1024ULL * 1024ULL;
+			endp++;
+		}
+		if (*endp != '\0' || val < SPOP_MIN_MAX_RESPONSE_SIZE ||
+		    val > SPOP_MAX_MAX_RESPONSE_SIZE) {
+			ha_alert("parsing [%s:%d] : '%s' expects a value in the range [%u, %u] bytes (optionally with a k/m suffix).\n",
+				 file, linenum, args[0],
+				 SPOP_MIN_MAX_RESPONSE_SIZE, SPOP_MAX_MAX_RESPONSE_SIZE);
+			err_code |= ERR_ALERT | ERR_FATAL;
+			goto out;
+		}
+		curagent->max_response_size = (unsigned int)val;
 	}
 	else if (strcmp(args[0], "max-waiting-frames") == 0) {
 		if (!*args[1]) {

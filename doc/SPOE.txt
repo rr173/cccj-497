@@ -233,6 +233,23 @@ max-frame-size <number>
   It must be in the range [256, tune.bufsize-4] (4 bytes are reserved for the
   frame length). By default, it is set to (tune.bufsize-4).
 
+max-response-size <number>
+  Set the maximum total number of action bytes accepted in a single AGENT-ACK
+  response, including a response reassembled from several fragments of the
+  "response-fragmentation" extension (see section 3.2.1). The limit counts the
+  encoded LIST-OF-ACTIONS payload bytes across all fragments of one response,
+  not the SPOP frame headers. It must be in the range [256, 16777216] and may
+  be given with a 'k' or 'm' suffix (e.g. "32k" or "32768"). By default, it
+  is set to 32768 (32 KiB).
+
+  A response whose reassembled action list exceeds this limit is rejected for
+  the corresponding request with the SPOP error code 3 ("frame is too big");
+  none of its actions are applied. The agent connection and the other
+  in-flight responses are not affected. This keyword is also accepted under
+  the aliases "max-ack-size", "max-action-size", "max-action-bytes",
+  "max-response-bytes", "max-ack-bytes", "max-response-actions" and
+  "response-max-size".
+
 max-waiting-frames <number>  [DEPRECATED]
   Set the maximum number of frames waiting for an acknowledgement on the same
   connection. This value is only used when the pipelinied or asynchronous
@@ -302,6 +319,18 @@ no option send-frag-payload
 
   This parameter is now deprecated and ignored. It will be removed in future
   versions.
+
+option response-fragmentation
+no option response-fragmentation
+  Enable or disable the "response-fragmentation" SPOP extension, which allows
+  an agent to split one AGENT-ACK action list into several frames when it does
+  not fit in the negotiated "max-frame-size". This option is enabled by
+  default. The extension is only used on a connection when both sides announce
+  the capability during the HELLO handshake (see section 3.2.1). With
+  "no option response-fragmentation", HAProxy does not advertise the
+  capability and keeps rejecting frames without the FIN bit with error code
+  10 ("payload fragmentation is not supported"), preserving the historical
+  single-frame behavior.
 
 option set-on-error <var name>
   Define the variable to set when an error occurred during an event processing.
@@ -716,18 +745,57 @@ actions.
             |   | T |          |
             +---+---+----------+
 
-    FIN: Indicates that this is the final payload fragment. The first fragment
-         may also be the final fragment. The payload fragmentation was removed
-         and is now deprecated. It means the FIN flag must be set on all
-         frames.
+    FIN: Indicates that this is the final fragment of a payload. The first
+         fragment may also be the final fragment (the unfragmented case).
+         All frames of a legacy, single-frame exchange have FIN set. Under
+         the "response-fragmentation" extension (see 3.2.1), a fragmented
+         ACK consists of one or more frames with FIN clear followed by a
+         final frame with FIN set.
 
-    ABORT: Indicates that the processing of the current frame must be
-           cancelled.
+    ABORT: Indicates that the processing of the current fragmented response
+           must be cancelled. It is set on a fragment of the same stream and
+           frame id (the FIN bit is also set by convention). HAProxy fails
+           only the corresponding request and keeps the connection usable.
 
 
 Frames cannot exceed a maximum size negotiated between HAProxy and agents
 during the HELLO handshake. Most of time, payload will be small enough to send
-it in one frame.
+it in one frame. When the "response-fragmentation" extension is negotiated,
+an agent may split a large AGENT-ACK LIST-OF-ACTIONS over several frames so
+that every frame stays within the negotiated max-frame-size. The following
+rules apply to ACK response fragmentation:
+
+  * An unfragmented ACK consists of a single AGENT-ACK frame with the FIN bit
+    set, exactly as in the historical convention. Existing agents that do
+    not announce the extension keep working unchanged.
+
+  * A fragmented ACK consists of several frames sharing the same STREAM-ID
+    and FRAME-ID as the NOTIFY being acknowledged:
+      - the first fragment is an AGENT-ACK frame (type 103) with FIN clear;
+      - the following fragments use either type UNSET (0), as in the
+        historical fragmentation design, or AGENT-ACK (103);
+      - all fragments except the last have FIN clear;
+      - the last fragment has FIN set (its type may be UNSET or AGENT-ACK).
+    The concatenation of the fragment payloads (each payload is the frame
+    content after the type/flags/stream-id/frame-id metadata) is the single
+    complete LIST-OF-ACTIONS for that notification.
+
+  * Fragments of different ACK responses may be interleaved on the same TCP
+    connection. HAProxy reassembles each response independently per
+    STREAM-ID/FRAME-ID; a response that completes while another one is still
+    fragmented is processed normally and obtains its own variables and
+    routing result.
+
+  * The total reassembled action size is bounded by the agent's
+    "max-response-size" limit (default 32 KiB). Exceeding it, a truncated or
+    illegally encoded action list, or an invalid fragment sequence makes
+    HAProxy fail the corresponding request with a clear SPOP error
+    (respectively codes 3, 4 and 10/11) and report it through the
+    "set-on-error" variable (value 256+<SPOP code>) and the logs. The whole
+    action list is validated before any variable is updated, so a failed
+    response leaves every business variable at its previous value. Other
+    responses on the same connection and subsequent notifications still
+    succeed.
 
 IMPORTANT : The maximum size supported by peers for a frame must be greater
             than or equal to 256 bytes. A good common value is the HAProxy
@@ -745,9 +813,30 @@ Here are the list of official capabilities that HAProxy and agents can support:
                 ACK frames can be send in any order, but always on the same TCP
                 connection used for the corresponding NOTIFY frame.
 
+  * fragmentation / response-fragmentation: This is the ability to receive
+                a fragmented payload split over several frames sharing the
+                same STREAM-ID and FRAME-ID (see section 3.2). For the
+                response path (agent -> HAProxy AGENT-ACK frames), HAProxy
+                announces the token "fragmentation" and the canonical token
+                "response-fragmentation" in its HAPROXY-HELLO capabilities
+                when the "option response-fragmentation" is enabled (the
+                default). An agent that supports the extension must list one
+                of these tokens in its AGENT-HELLO capabilities; fragmented
+                ACKs are then accepted on that connection. The token
+                "fragmentation" is kept for compatibility with the
+                historical SPOP fragmentation convention (continuation
+                frames use type UNSET); the aliases "response-frag" and
+                "ack-fragmentation" are also accepted on the agent side.
+                This capability only concerns the receiver of the fragmented
+                frames; HAProxy never sends fragmented NOTIFY frames.
+
 Unsupported or unknown capabilities are silently ignored, when possible.
 
-NOTE: Fragmentation and async capabilities were deprecated and are now ignored.
+NOTE: The old "async" capability remains deprecated and is ignored. The
+      historical "fragmentation" behavior had been removed from HAProxy and
+      is revived here as the negotiated response-fragmentation extension
+      described above; agents that do not announce it keep using the
+      single-frame ACK convention exactly as before.
 
 3.2.2. Frame types overview
 ----------------------------
@@ -840,6 +929,24 @@ implementation.
        |           ACK               |
        | <-------------------------- |
        |                             |
+
+  * Notify / fragmented Ack exchange (response-fragmentation extension):
+
+    HAPROXY                       AGENT SRV
+       |          NOTIFY (sid=S,fid=F) |
+       | --------------------------> |
+       |                             |
+       |      ACK frag 1 (FIN=0,type=103,sid=S,fid=F)
+       | <-------------------------- |
+       |      ACK frag 2 (FIN=0,type=0,  sid=S,fid=F)
+       | <-------------------------- |
+       |      ...                    |
+       |      ACK frag N (FIN=1,type=0,  sid=S,fid=F)
+       | <-------------------------- |
+       |                             |
+    The fragments are reassembled into one LIST-OF-ACTIONS and applied
+    atomically. Fragments of other streams may be interleaved between
+    these frames; each response is tracked independently by sid/fid.
 
   * Connection closed by haproxy:
 

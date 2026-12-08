@@ -4,16 +4,19 @@
 #include <import/eb32tree.h>
 
 #include <haproxy/api.h>
+#include <haproxy/applet.h>
 #include <haproxy/cfgparse.h>
 #include <haproxy/connection.h>
 #include <haproxy/dynbuf.h>
 #include <haproxy/list.h>
+#include <haproxy/log.h>
 #include <haproxy/mux_spop-t.h>
 #include <haproxy/net_helper.h>
 #include <haproxy/proxy.h>
 #include <haproxy/spoe.h>
 #include <haproxy/session.h>
 #include <haproxy/stconn.h>
+#include <haproxy/stream-t.h>
 #include <haproxy/sym.h>
 #include <haproxy/task.h>
 #include <haproxy/trace.h>
@@ -21,6 +24,17 @@
 /* 32 buffers: one for the ring's root, rest for the mbuf itself */
 #define SPOP_C_MBUF_CNT 32
 
+
+/* Reassembly state of a fragmented ACK response carried by a SPOP stream.
+ * A fragmented response is a sequence of ACK frames (first one typed
+ * AGENT-ACK, following ones possibly typed UNSET) sharing the stream and
+ * frame ids, with FIN clear on all but the last frame. */
+enum spop_frag_state {
+	SPOP_FRAG_IDLE = 0,  /* no fragmented response in progress */
+	SPOP_FRAG_ACTIVE,    /* at least one non-final fragment received */
+	SPOP_FRAG_DONE,      /* final (FIN) fragment received, payload complete */
+	SPOP_FRAG_ERROR,     /* protocol/size error while reassembling */
+};
 
 /* SPOP connection descriptor */
 struct spop_conn {
@@ -77,6 +91,15 @@ struct spop_strm {
 	enum spop_strm_st state;      /* SPOP stream state */
 
 	struct buffer rxbuf;          /* receive buffer, always valid (buf_empty or real buffer) */
+
+	/* Fragmented ACK response reassembly (response-fragmentation extension).
+	 * <frag_data> is the contiguous, heap-allocated concatenation of the
+	 * fragment action payloads; it is handed to the SPOE filter once the
+	 * FIN fragment completes the response. */
+	char    *frag_data;
+	size_t   frag_len;
+	size_t   frag_cap;
+	uint8_t  frag_state;          /* enum spop_frag_state */
 
 	struct eb32_node by_id;       /* place in spop_conn's streams_by_id */
 	struct wait_event *subs;      /* Address of the wait_event the stream connector associated is waiting on */
@@ -967,6 +990,96 @@ static void spop_strm_notify_recv(struct spop_strm *spop_strm)
 	}
 }
 
+/* Append <len> action bytes from <data> to the per-stream reassembly buffer,
+ * enforcing the operator-configured total response size. The buffer grows as
+ * needed. Returns 0 on success, -1 when the cap is exceeded or memory could
+ * not be allocated; *err is then filled with the SPOP error code. */
+static int spop_frag_append(struct spop_strm *spop_strm, const char *data, size_t len,
+                            enum spop_error *err)
+{
+	struct spop_conn *spop_conn = spop_strm->spop_conn;
+	unsigned int cap = spop_conn->agent ? spop_conn->agent->max_response_size
+	                                    : SPOP_DEFAULT_MAX_RESPONSE_SIZE;
+	size_t need = spop_strm->frag_len + len;
+
+	if (need > cap) {
+		*err = SPOP_ERR_TOO_BIG;
+		return -1;
+	}
+	if (need > spop_strm->frag_cap) {
+		size_t new_cap = spop_strm->frag_cap ? spop_strm->frag_cap : 4096;
+		char *new_data;
+
+		while (new_cap < need)
+			new_cap *= 2;
+		if (new_cap > SPOP_MAX_MAX_RESPONSE_SIZE) {
+			*err = SPOP_ERR_TOO_BIG;
+			return -1;
+		}
+		new_data = realloc(spop_strm->frag_data, new_cap);
+		if (!new_data) {
+			*err = SPOP_ERR_RES;
+			return -1;
+		}
+		spop_strm->frag_data = new_data;
+		spop_strm->frag_cap = new_cap;
+	}
+	memcpy(spop_strm->frag_data + spop_strm->frag_len, data, len);
+	spop_strm->frag_len = need;
+	return 0;
+}
+
+/* Report a fragmented-response protocol/size error for this request only.
+ * The SPOP connection itself stays RUNNING so the other in-flight responses
+ * and later notifications are unaffected. The error is propagated to the
+ * SPOE applet through the stream connector abort information. */
+static void spop_frag_fail(struct spop_strm *spop_strm, enum spop_error err,
+                           const char *reason)
+{
+	struct spop_conn *spop_conn = spop_strm->spop_conn;
+
+	spop_strm->frag_state = SPOP_FRAG_ERROR;
+	TRACE_ERROR("fragmented ACK error while reassembling response",
+		    SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK|SPOP_EV_SPOP_STRM_ERR,
+		    spop_conn->conn, spop_strm, 0, (size_t[]){err});
+	if (spop_conn->agent)
+		send_log(spop_conn->agent->fe, LOG_WARNING,
+			 "SPOE: [%s] fragmented ACK rejected on sid=%d: %s (SPOP code %d)\n",
+			 spop_conn->agent->id, spop_strm->id, reason, err);
+	spop_strm_error(spop_strm, err);
+}
+
+/* Wake the SPOE applet task attached to the internal stream of this mux
+ * stream, so it can pick up a completed out-of-band fragmented ACK. */
+static void spop_strm_wake_applet(struct spop_strm *spop_strm)
+{
+	struct stconn *scb = spop_strm_sc(spop_strm);
+	struct stream *strm;
+	struct appctx *appctx;
+
+	if (!scb || !(strm = __sc_strm(scb)) || !strm->scf)
+		return;
+	appctx = sc_appctx(strm->scf);
+	if (appctx)
+		appctx_wakeup(appctx);
+}
+
+/* Public accessor used by the SPOE filter to read a reassembled ACK. See
+ * spoe.h for the lifetime contract. */
+const char *spop_mux_frag_ack(struct stconn *sc, size_t *len)
+{
+	struct spop_strm *spop_strm = __sc_mux_strm(sc);
+
+	if (len)
+		*len = 0;
+	if (!spop_strm || !(spop_strm->flags & SPOP_SF_FRAG_READY) ||
+	    spop_strm->frag_state != SPOP_FRAG_DONE || !spop_strm->frag_data)
+		return NULL;
+	if (len)
+		*len = spop_strm->frag_len;
+	return spop_strm->frag_data;
+}
+
 /* Attempts to notify the data layer of send availability */
 static void spop_strm_notify_send(struct spop_strm *spop_strm)
 {
@@ -1172,6 +1285,7 @@ static void spop_strm_destroy(struct spop_strm *spop_strm)
 		b_free(&spop_strm->rxbuf);
 		offer_buffers(NULL, 1);
 	}
+	free(spop_strm->frag_data);
 	if (spop_strm->subs)
 		spop_strm->subs->events = 0;
 
@@ -1213,6 +1327,10 @@ static struct spop_strm *spop_strm_new(struct spop_conn *spop_conn, int id)
 	spop_strm->flags = SPOP_SF_NONE;
 	spop_strm->state = SPOP_SS_IDLE;
 	spop_strm->rxbuf = BUF_NULL;
+	spop_strm->frag_data = NULL;
+	spop_strm->frag_len = 0;
+	spop_strm->frag_cap = 0;
+	spop_strm->frag_state = SPOP_FRAG_IDLE;
 
 	spop_strm->by_id.key = spop_strm->id = id;
 	spop_strm->fid = 0;
@@ -1369,7 +1487,6 @@ static int spop_conn_send_hello(struct spop_conn *spop_conn)
 {
 	struct buffer outbuf;
 	struct buffer *mbuf;
-	struct buffer *chk;
 	char *p, *end;
 	size_t sz;
 	int ret = 0;
@@ -1424,19 +1541,38 @@ static int spop_conn_send_hello(struct spop_conn *spop_conn)
 	if (encode_varint(spop_conn->max_frame_size, &p, end) == -1)
 		goto full;
 
-	/* "capabilities" K/V item */
-	sz = SPOP_SLEN(SPOP_CAPABILITIES_KEY);
-	if (spoe_encode_buffer(SPOP_CAPABILITIES_KEY, sz, &p, end) == -1)
-		goto full;
+	/* "capabilities" K/V item. Advertise the negotiated features this
+	 * peer supports receiving: pipelining and, when enabled on the agent
+	 * configuration, the fragmented ACK response extension (both the
+	 * historical "fragmentation" token and the canonical
+	 * "response-fragmentation" token are announced for interoperability). */
+	{
+		char capbuf[160];
+		int caplen = 0;
+		int have_pipe = spop_conn->agent &&
+		                (spop_conn->agent->flags & SPOE_FL_PIPELINING);
+		int have_frag = spop_conn->agent &&
+		                (spop_conn->agent->flags & SPOE_FL_RESP_FRAG);
 
-	*p++ = SPOP_DATA_T_STR;
-	chk = get_trash_chunk();
-	if (spop_conn->agent && (spop_conn->agent->flags & SPOE_FL_PIPELINING)) {
-		memcpy(chk->area, "pipelining", 10);
-		chk->data += 10;
+		sz = SPOP_SLEN(SPOP_CAPABILITIES_KEY);
+		if (spoe_encode_buffer(SPOP_CAPABILITIES_KEY, sz, &p, end) == -1)
+			goto full;
+
+		*p++ = SPOP_DATA_T_STR;
+		if (have_pipe)
+			caplen += snprintf(capbuf + caplen, sizeof(capbuf) - caplen,
+			                   "pipelining");
+		if (have_frag)
+			caplen += snprintf(capbuf + caplen, sizeof(capbuf) - caplen,
+			                   "%s%s,%s,%s,%s", have_pipe ? "," : "",
+			                   SPOP_CAP_FRAGMENTATION, SPOP_CAP_RESP_FRAG,
+			                   SPOP_CAP_RESP_FRAG_ALT1,
+			                   SPOP_CAP_RESP_FRAG_ALT2);
+		if (caplen < 0 || caplen >= (int)sizeof(capbuf))
+			goto full;
+		if (spoe_encode_buffer(capbuf, caplen, &p, end) == -1)
+			goto full;
 	}
-	if (spoe_encode_buffer(chk->area, chk->data, &p, end) == -1)
-		goto full;
 
 	/* (optional) "engine-id" K/V item, if present */
 	if (spop_conn->agent && spop_conn->agent->engine_id != NULL) {
@@ -1644,6 +1780,7 @@ static int spop_conn_handle_hello(struct spop_conn *spop_conn)
 	char *p, *end;
 	int vsn, max_frame_size;
 	unsigned int flags;
+	unsigned int frag_caps = 0; /* agent advertised the fragmented ACK extension */
 
 	TRACE_ENTER(SPOP_EV_RX_FRAME|SPOP_EV_RX_HELLO, spop_conn->conn);
 
@@ -1749,24 +1886,44 @@ static int spop_conn_handle_hello(struct spop_conn *spop_conn)
 				goto fail;
 			}
 
+			/* Split the comma-separated capability list and match
+			 * the tokens we understand. Unknown tokens are ignored,
+			 * as required by the SPOP specification. */
 			while (sz) {
-				char *delim;
+				char *tok;
+				size_t tlen;
 
 				/* Skip leading spaces */
-				for (; isspace((unsigned char)*str) && sz; str++, sz--);
-
-				if (sz >= 10 && !strncmp(str, "pipelining", 10)) {
-					str += 10; sz -= 10;
-					if (!sz || isspace((unsigned char)*str) || *str == ',')
-						flags |= SPOE_FL_PIPELINING;
+				while (sz && isspace((unsigned char)*str)) {
+					str++;
+					sz--;
 				}
+				tok = str;
+				while (sz && *str != ',') {
+					str++;
+					sz--;
+				}
+				tlen = str - tok;
+				while (tlen && isspace((unsigned char)tok[tlen - 1]))
+					tlen--;
 
-				/* Get the next comma or break */
-				if (!sz || (delim = memchr(str, ',', sz)) == NULL)
-					break;
-				delim++;
-				sz -= (delim - str);
-				str = delim;
+				if (tlen == strlen("pipelining") &&
+				    !strncmp(tok, "pipelining", tlen))
+					flags |= SPOE_FL_PIPELINING;
+				else if ((tlen == strlen(SPOP_CAP_FRAGMENTATION) &&
+				          !strncmp(tok, SPOP_CAP_FRAGMENTATION, tlen)) ||
+					 (tlen == strlen(SPOP_CAP_RESP_FRAG) &&
+				          !strncmp(tok, SPOP_CAP_RESP_FRAG, tlen)) ||
+					 (tlen == strlen(SPOP_CAP_RESP_FRAG_ALT1) &&
+				          !strncmp(tok, SPOP_CAP_RESP_FRAG_ALT1, tlen)) ||
+					 (tlen == strlen(SPOP_CAP_RESP_FRAG_ALT2) &&
+				          !strncmp(tok, SPOP_CAP_RESP_FRAG_ALT2, tlen)))
+					frag_caps = 1;
+
+				if (sz && *str == ',') {
+					str++;
+					sz--;
+				}
 			}
 		}
 		else {
@@ -1791,6 +1948,15 @@ static int spop_conn_handle_hello(struct spop_conn *spop_conn)
 	if (!(flags & SPOE_FL_PIPELINING))
 		spop_conn->streams_limit = 1;
 	spop_conn->max_frame_size = (unsigned int)max_frame_size;
+
+	/* The fragmented ACK extension is active on this connection only when
+	 * both sides support it: HAProxy has it enabled in the agent config
+	 * and the agent advertised one of the fragment capability tokens. */
+	if (frag_caps && spop_conn->agent &&
+	    (spop_conn->agent->flags & SPOE_FL_RESP_FRAG))
+		spop_conn->flags |= SPOP_CF_RESP_FRAG;
+	else
+		spop_conn->flags &= ~SPOP_CF_RESP_FRAG;
 
 
 	TRACE_PROTO("SPOP AGENT HELLO frame rcvd", SPOP_EV_RX_FRAME|SPOP_EV_RX_HELLO, spop_conn->conn, 0, 0, (size_t[]){spop_conn->dfl});
@@ -1914,10 +2080,117 @@ static int spop_conn_handle_disconnect(struct spop_conn *spop_conn)
 	return 0;
 }
 
+/* Process one frame belonging to a negotiated fragmented ACK response. The
+ * frame header has already been stripped and <spop_conn->dfl> is the length
+ * of the fragment's action chunk, contiguous in the demux buffer. Chunks are
+ * concatenated into the per-stream reassembly buffer, so fragments of
+ * different responses may freely interleave on the same connection.
+ *
+ * Returns 1 when the frame was handled (the demux loop drains its payload),
+ * 0 only in the unexpected missing-data case handled by the caller. */
+static int spop_conn_handle_ack_fragment(struct spop_conn *spop_conn,
+					 struct spop_strm *spop_strm)
+{
+	const char *data = b_head(&spop_conn->dbuf);
+	size_t len = spop_conn->dfl;
+	enum spop_error err = SPOP_ERR_INVALID;
+
+	TRACE_ENTER(SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm,
+		    0, (size_t[]){len});
+
+	/* The agent explicitly cancels this response. */
+	if (spop_conn->dff & SPOP_FRM_FL_ABRT) {
+		spop_frag_fail(spop_strm, SPOP_ERR_INVALID,
+			       "agent set the ABORT flag on a fragmented ACK");
+		TRACE_LEAVE(SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm);
+		return 1;
+	}
+
+	/* Late fragments for a response that already failed: drain and ignore. */
+	if (spop_strm->frag_state == SPOP_FRAG_ERROR) {
+		TRACE_DEVEL("dropping fragment for failed ACK response",
+			    SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm);
+		TRACE_LEAVE(SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm);
+		return 1;
+	}
+
+	if (!(spop_conn->dff & SPOP_FRM_FL_FIN)) {
+		/* Non-final fragment: start or continue reassembly. */
+		if (spop_strm->frag_state == SPOP_FRAG_IDLE) {
+			/* The first fragment must carry the ACK frame type. */
+			if (spop_conn->dft != SPOP_FRM_T_AGENT_ACK) {
+				spop_frag_fail(spop_strm, SPOP_ERR_INTERLACED_FRAMES,
+					       "first ACK fragment does not use the ACK frame type");
+				TRACE_LEAVE(SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm);
+				return 1;
+			}
+			spop_strm->frag_state = SPOP_FRAG_ACTIVE;
+		} else if (spop_strm->frag_state != SPOP_FRAG_ACTIVE) {
+			spop_frag_fail(spop_strm, SPOP_ERR_INTERLACED_FRAMES,
+				       "fragment received after response completion");
+			TRACE_LEAVE(SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm);
+			return 1;
+		}
+
+		if (spop_frag_append(spop_strm, data, len, &err) < 0) {
+			spop_frag_fail(spop_strm, err,
+				       err == SPOP_ERR_TOO_BIG
+				       ? "total response action bytes exceed max-response-size"
+				       : "cannot allocate reassembly buffer");
+			TRACE_LEAVE(SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm);
+			return 1;
+		}
+		TRACE_PROTO("SPOP ACK fragment rcvd", SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK,
+			    spop_conn->conn, spop_strm, 0,
+			    (size_t[]){spop_strm->frag_len});
+		TRACE_LEAVE(SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm);
+		return 1;
+	}
+
+	/* Final fragment (FIN set): append the last chunk and complete. */
+	if (spop_strm->frag_state == SPOP_FRAG_IDLE) {
+		/* A FIN frame with no preceding fragment is a plain single-frame
+		 * ACK and must have been routed to the legacy path; treat it as
+		 * a one-chunk reassembly anyway for robustness. */
+		if (spop_conn->dft != SPOP_FRM_T_AGENT_ACK &&
+		    spop_conn->dft != SPOP_FRM_T_UNSET) {
+			spop_frag_fail(spop_strm, SPOP_ERR_INVALID,
+				       "unexpected frame type on final ACK fragment");
+			TRACE_LEAVE(SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm);
+			return 1;
+		}
+		spop_strm->frag_state = SPOP_FRAG_ACTIVE;
+	}
+
+	if (spop_frag_append(spop_strm, data, len, &err) < 0) {
+		spop_frag_fail(spop_strm, err,
+			       err == SPOP_ERR_TOO_BIG
+			       ? "total response action bytes exceed max-response-size"
+			       : "cannot allocate reassembly buffer");
+		TRACE_LEAVE(SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm);
+		return 1;
+	}
+
+	spop_strm->frag_state = SPOP_FRAG_DONE;
+	spop_strm->flags |= SPOP_SF_FRAG_READY;
+	TRACE_PROTO("SPOP fragmented ACK reassembled", SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK,
+		    spop_conn->conn, spop_strm, 0, (size_t[]){spop_strm->frag_len});
+
+	/* Hand the complete action list to the SPOE applet, which reads it via
+	 * spop_mux_frag_ack() and decodes/applies it atomically. */
+	spop_strm_wake_applet(spop_strm);
+	TRACE_LEAVE(SPOP_EV_RX_FRAME|SPOP_EV_RX_ACK, spop_conn->conn, spop_strm);
+	return 1;
+}
+
 /* Processes an AGENT ACK frame. Returns > 0 on success, 0 if it couldn't
  * do anything.
  *
- * TODO: for now cannot be fragmented.
+ * Single-frame ACKs (the historical convention, FIN set on the only frame)
+ * are transferred verbatim into the stream receive buffer. When the
+ * response-fragmentation extension was negotiated, a sequence of frames
+ * with the FIN bit clear terminated by a FIN frame is reassembled per stream
+ * by spop_conn_handle_ack_fragment().
  */
 static int spop_conn_handle_ack(struct spop_conn *spop_conn, struct spop_strm *spop_strm)
 {
@@ -1941,6 +2214,16 @@ static int spop_conn_handle_ack(struct spop_conn *spop_conn, struct spop_strm *s
 
 	if (unlikely(b_contig_data(dbuf, 0) < spop_conn->dfl))
 		b_slow_realign_ofs(dbuf, trash.area, 0);
+
+	/* Route frames belonging to a negotiated fragmented response. This
+	 * covers non-FIN fragments, the FIN terminator of an active sequence
+	 * and explicit ABORT frames. A lone FIN ACK with no active sequence
+	 * keeps the original single-frame path below. */
+	if ((spop_conn->flags & SPOP_CF_RESP_FRAG) &&
+	    ((spop_conn->dff & SPOP_FRM_FL_ABRT) ||
+	     !(spop_conn->dff & SPOP_FRM_FL_FIN) ||
+	     spop_strm->frag_state == SPOP_FRAG_ACTIVE))
+		return spop_conn_handle_ack_fragment(spop_conn, spop_strm);
 
 	spop_conn->flags &= ~SPOP_CF_DEM_SFULL;
 	rxbuf = spop_get_buf(spop_conn, &spop_strm->rxbuf);
@@ -2140,8 +2423,18 @@ static void spop_process_demux(struct spop_conn *spop_conn)
 			spop_conn->dff = hdr.flags;
 			TRACE_STATE("SPOP frame header rcvd", SPOP_EV_RX_FRAME|SPOP_EV_RX_FHDR, spop_conn->conn);
 
-			/* Perform sanity check on the frame header */
-			if (!(spop_conn->dff & SPOP_FRM_FL_FIN)) {
+			/* Perform sanity check on the frame header. A frame without
+			 * the FIN bit is only accepted as a fragment of a response
+			 * negotiated through the response-fragmentation extension:
+			 * the first fragment is an AGENT-ACK and the following
+			 * ones may use the UNSET frame type, all sharing the
+			 * stream and frame ids. Every other non-FIN frame keeps
+			 * the historical "fragmentation not supported" error. */
+			if (!(spop_conn->dff & SPOP_FRM_FL_FIN) &&
+			    !(spop_conn->flags & SPOP_CF_RESP_FRAG &&
+			      spop_conn->dsi > 0 && spop_conn->dfi != 0 &&
+			      (spop_conn->dft == SPOP_FRM_T_AGENT_ACK ||
+			       spop_conn->dft == SPOP_FRM_T_UNSET))) {
 				spop_conn_error(spop_conn, SPOP_ERR_FRAG_NOT_SUPPORTED);
 				TRACE_ERROR("frame fragmentation not supported", SPOP_EV_RX_FRAME|SPOP_EV_RX_FHDR|SPOP_EV_SPOP_CONN_ERR, spop_conn->conn);
 				TRACE_STATE("switching to ERROR", SPOP_EV_RX_FRAME|SPOP_EV_RX_FHDR|SPOP_EV_SPOP_CONN_ERR, spop_conn->conn);
@@ -2225,6 +2518,17 @@ static void spop_process_demux(struct spop_conn *spop_conn)
 			if (spop_conn->dsi > 0)
 				ret = spop_conn_handle_ack(spop_conn, spop_strm);
 			break;
+		case SPOP_FRM_T_UNSET:
+			/* Continuation fragment of a fragmented ACK. With the
+			 * negotiated extension, all fragments share the ACK
+			 * stream/frame ids and the first one keeps the ACK type;
+			 * subsequent fragments may carry the UNSET type. */
+			if (spop_conn->dsi > 0 &&
+			    (spop_conn->flags & SPOP_CF_RESP_FRAG))
+				ret = spop_conn_handle_ack(spop_conn, spop_strm);
+			else
+				goto ignore_frame;
+			break;
 		default:
 		  ignore_frame:
 			TRACE_PROTO("receiving SPOP ignored frame", SPOP_EV_RX_FRAME, spop_conn->conn, spop_strm);
@@ -2287,7 +2591,7 @@ static void spop_process_demux(struct spop_conn *spop_conn)
 	    (b_data(&spop_strm->rxbuf) ||
 	     spop_conn_read0_pending(spop_conn) ||
 	     spop_strm->state == SPOP_SS_CLOSED ||
-	     (spop_strm->flags & SPOP_SF_ACK_RCVD) ||
+	     (spop_strm->flags & (SPOP_SF_ACK_RCVD|SPOP_SF_FRAG_READY)) ||
 	     se_fl_test(spop_strm->sd, SE_FL_ERROR | SE_FL_ERR_PENDING | SE_FL_EOS))) {
 		/* we may have to signal the upper layers */
 		TRACE_DEVEL("notifying stream before switching SID", SPOP_EV_RX_FRAME|SPOP_EV_STRM_WAKE, spop_conn->conn, spop_strm);
